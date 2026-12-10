@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP Apps dev host · case-review</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, "Segoe UI", sans-serif; color:#1d2433; display:flex;
+         height:100vh; background:#f5f6f8; }
+  aside { width:300px; border-right:1px solid #e4e7ec; background:#fff; overflow:auto; }
+  aside h1 { font-size:14px; margin:0; padding:12px; border-bottom:1px solid #e4e7ec; }
+  .case { padding:6px 12px; cursor:pointer; border-bottom:1px solid #f0f1f3; }
+  .case:hover, .case.active { background:#eef3ff; }
+  .case small { color:#667085; display:block; }
+  main { flex:1; overflow:auto; padding:12px; }
+  .bar { color:#667085; margin-bottom:8px; }
+  iframe { width:100%; border:1px solid #e4e7ec; border-radius:8px; background:#fff; height:400px; }
+  #log { font:12px ui-monospace, Consolas, monospace; color:#667085; white-space:pre-wrap; margin-top:8px; }
+</style>
+</head>
+<body>
+<aside><h1>case-review · list_cases</h1><div id="cases"></div></aside>
+<main>
+  <div class="bar" id="bar">Pick a case: the host calls review_case and renders its ui:// resource.</div>
+  <iframe id="view" sandbox="allow-scripts" title="case-review app"></iframe>
+  <div id="log"></div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const iframe = document.getElementById("view");
+  let uiHtml = null, lastResult = null, lastArgs = null, viewReady = false;
+
+  async function rpc(method, params) {
+    const r = await fetch("/rpc", { method: "POST", headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ method, params }) });
+    const body = await r.json();
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  }
+  function log(line) {
+    const el = document.getElementById("log");
+    el.textContent = (new Date().toISOString().slice(11, 19) + " " + line + "\n" + el.textContent).slice(0, 4000);
+  }
+  function toView(msg) { iframe.contentWindow.postMessage(msg, "*"); }
+
+  // ---- host side of the MCP Apps protocol ----
+  window.addEventListener("message", async (event) => {
+    if (event.source !== iframe.contentWindow) return;   // only our view
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/initialize") {
+      log("view → ui/initialize");
+      toView({ jsonrpc: "2.0", id: msg.id, result: {
+        protocolVersion: "2026-01-26",
+        hostInfo: { name: "day24-dev-host", version: "1.0.0" },
+        hostCapabilities: { serverTools: {} },
+        hostContext: { theme: "light", displayMode: "inline" } } });
+    } else if (msg.method === "ui/notifications/initialized") {
+      log("view → initialized; host → tool-input, tool-result");
+      viewReady = true; pushResult();
+    } else if (msg.method === "tools/call") {
+      log("view → tools/call " + msg.params.name + " " + JSON.stringify(msg.params.arguments));
+      try {
+        const result = await rpc("tools/call", msg.params);
+        toView({ jsonrpc: "2.0", id: msg.id, result });
+        log("flag result: " + (result.content || []).map(c => c.text).join(" "));
+      } catch (err) {
+        toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: err.message } });
+      }
+    } else if (msg.method === "ui/notifications/size-changed") {
+      iframe.style.height = Math.max(200, Math.min(4000, msg.params.height + 4)) + "px";
+    } else if (msg.id !== undefined) {
+      toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "not supported" } });
+    }
+  });
+
+  function pushResult() {
+    if (!viewReady || !lastResult) return;
+    toView({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: lastArgs } });
+    toView({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: lastResult });
+  }
+
+  async function openCase(caseId) {
+    document.querySelectorAll(".case").forEach(n => n.classList.toggle("active", n.dataset.id === caseId));
+    lastArgs = { case_id: caseId };
+    lastResult = await rpc("tools/call", { name: "review_case", arguments: lastArgs });
+    document.getElementById("bar").textContent =
+      "review_case(" + caseId + ") · text fallback: " + (lastResult.content || [])[0].text.split("\n")[0];
+    if (viewReady) { pushResult(); return; }
+    const res = await rpc("resources/read", { uri: "ui://case-review/review.html" });
+    const content = res.contents[0];
+    log("resources/read " + content.uri + " (" + content.mimeType + ")");
+    uiHtml = content.text;
+    iframe.srcdoc = uiHtml;  // sandboxed: scripts only, no same-origin access
+  }
+  window.openCase = openCase;
+
+  (async () => {
+    const tools = await rpc("tools/list", {});
+    log("tools/list: " + tools.tools.map(t => t.name + (t._meta && t._meta.ui ? " [ui " +
+        (t._meta.ui.visibility || ["model", "app"]).join("/") + "]" : "")).join(", "));
+    const list = await rpc("tools/call", { name: "list_cases", arguments: {} });
+    const box = document.getElementById("cases");
+    for (const c of list.structuredContent.cases) {
+      const row = document.createElement("div");
+      row.className = "case"; row.dataset.id = c.case_id;
+      row.append(document.createTextNode(c.case_id));
+      const small = document.createElement("small");
+      small.textContent = c.primary_issue + " · " + c.case_status + " · " + c.refund_brl + " BRL";
+      row.append(small);
+      row.addEventListener("click", () => openCase(c.case_id));
+      box.append(row);
+    }
+    const q = new URLSearchParams(location.search).get("case");
+    if (q) openCase(q);
+  })();
+})();
+</script>
+</body>
+</html>

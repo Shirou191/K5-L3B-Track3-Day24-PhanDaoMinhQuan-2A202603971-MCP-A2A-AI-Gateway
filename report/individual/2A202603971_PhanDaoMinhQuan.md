@@ -195,7 +195,8 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 - **AI**: Claude Code (Claude Opus 5.5) hỗ trợ đọc tài liệu repo, dựng môi trường, viết script khám
   phá dữ liệu qua MCP (chạy ngoài repo, không đọc file của server), viết `workflow.py`,
-  `ARCHITECTURE.md` và nháp báo cáo này. Mình đã đọc lại và chạy kiểm tra từng phần; mọi số liệu
+  `ARCHITECTURE.md`, code bài bonus trong `advanced/` (cùng script tự động hoá trình duyệt để
+  chụp ảnh demo) và nháp báo cáo này. Mình đã đọc lại và chạy kiểm tra từng phần; mọi số liệu
   lấy từ `results/runs.csv`, `day24 simulate` và `outputs/` do code của mình sinh ra.
 - **Tài liệu**: `README.md`, `docs/GUIDE.md`, `docs/mock-server.md`, `docs/resilience.md`,
   `RUBRIC.md`, `RULES.md`, JSON Schema trong `contracts/`, nội dung `get_policy` của 5 topic.
@@ -203,4 +204,96 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài bonus.
+Làm cả hai bài, code trong [`advanced/`](../../advanced/README.md) (có README cách chạy). Không bài
+nào sửa `workflow.py`, `outputs/`, `traces/trace.jsonl` hay `results/runs.csv`; `day24 verify`
+vẫn PASS 9/9 sau khi làm bonus. Test: `pytest -q advanced/tests` → 15 passed (cùng 65 test gốc:
+80 passed).
+
+### 6.1 MCP Apps: `case-review` (`advanced/case_review/`)
+
+- **Server** `case-review` dùng `MCPServer` + `mcp.server.apps.Apps`:
+  - `review_case(case_id)` gắn `_meta.ui.resourceUri = ui://case-review/review.html`;
+  - `flag_case(case_id, reason_code)` có `_meta.ui.visibility = ["app"]`, ghi
+    `review/flags.jsonl`;
+  - `list_cases()`, `list_flagged()` cho model.
+
+  Server chỉ đọc `outputs/` và `traces/trace.jsonl`, không gọi Evidence Gateway.
+- **Tiêu chí, đối chiếu với test in-process** (`async with Client(build_server(root))`, file
+  `advanced/tests/test_case_review.py`, 10 test):
+
+  | Tiêu chí | Kết quả |
+  |---|---|
+  | `list_tools` có `resourceUri` và `visibility=["app"]` | pass |
+  | `read_resource` trả MIME `text/html;profile=mcp-app` | pass |
+  | Phát hiện ref không có `tool_result_consumed` | pass: ref mồ côi hiện `unlinked`, có trong `unlinked_refs` |
+  | Từ chối 5 dạng `case_id` xấu (`../secrets`, `..\secrets`...) | pass |
+  | `flag_case` 2 lần cùng cặp chỉ tạo 1 dòng, `outputs/` không đổi byte nào | pass |
+  | Có `content` text cho host không hỗ trợ Apps | pass |
+- **Demo**: mình không dùng `examples/basic-host` (cần Node và clone repo ext-apps) mà viết một host
+  tối giản `dev_host.py` + `host.html`. Host này làm đúng vai host của spec: iframe
+  `sandbox="allow-scripts"`, trả lời `ui/initialize`, gửi `tool-input`/`tool-result`, chuyển
+  `tools/call` của view về server, đổi chiều cao theo `size-changed`. Đã duyệt 3 case trên output
+  thật của lần chạy `final` (063, 007, 008) và bấm "Flag case" **trong iframe** cho `L3A_MOCK_008`
+  (case mình không chắc ở mục 3.3). `review/flags.jsonl` có đúng 1 dòng
+  `{"case_id": "L3A_MOCK_008", "reason_code": "NEEDS_HUMAN_REVIEW"}`.
+
+  ![review L3A_MOCK_063](../../advanced/screenshots/mcp-apps-1-review-063.png)
+  ![review L3A_MOCK_007](../../advanced/screenshots/mcp-apps-2-review-007.png)
+  ![flag L3A_MOCK_008](../../advanced/screenshots/mcp-apps-3-flag-008.png)
+
+- **Thảo luận**:
+  1. *Vì sao tách server duyệt khỏi Evidence Gateway?* Quyền khác nhau: Evidence Gateway cấp
+     evidence và ghi audit theo key của agent; server duyệt chỉ đọc kết quả và ghi cờ của người
+     vận hành. Gộp lại thì UI có đường gọi tool cấp evidence (sinh `ev_...` mới vào audit) và lỗi
+     của UI có thể ảnh hưởng nguồn dữ liệu của agent.
+  2. *Khi nào cần người duyệt trước khi hoàn tiền?* Với output hiện tại, mình sẽ bắt duyệt khi có
+     một trong các điều kiện sau:
+     - `confidence < 0.9`;
+     - có `data_conflicts` (6 case);
+     - tiền hoàn lớn (ví dụ trên 500 BRL: `L3A_MOCK_010` 1528,99, `047` 517,64, `083` 516,10);
+     - có ref `unlinked`.
+
+     Các case `no_action` không cần duyệt vì không chi tiền.
+  3. *Dữ liệu nào không được đi qua `postMessage`?* `MCP_API_KEY` và mọi token, nội dung `.env`,
+     prompt hay chain-of-thought, dữ liệu evidence thô của khách (địa chỉ, `customer_id` đầy đủ).
+     View chỉ nhận `structuredContent` đã rút gọn của `review_case`.
+
+### 6.2 AG-UI: timeline điều tra + chat (`advanced/agui_app/`)
+
+- **Kiến trúc**: không sửa `solve_case`. `ObservingSource` bọc MCP source **bên dưới**
+  `ResilientGateway`, nên mỗi lần thử thành một bộ `TOOL_CALL_START/ARGS/END/RESULT` và retry hiện
+  lên UI. `ObservingTrace` bọc `TraceWriter`: `task_assigned`/`handoff` thành
+  `STEP_STARTED`/`STEP_FINISHED`, mọi trace event thành `STATE_DELTA add /timeline/-`. Output cuối
+  thành `STATE_DELTA replace /output` kèm một tin nhắn tóm tắt. Chat trả lời bằng luật, chỉ từ
+  output đã lưu theo `threadId` (không dùng LLM). Trace demo ghi `traces/agui-trace.jsonl`.
+- **Test** (`advanced/tests/test_agui.py`, 5 test, parse lại đúng định dạng SSE như trình duyệt):
+  - thứ tự event: `RUN_STARTED` đầu, đúng một event kết thúc ở cuối, text message và step khớp
+    nhau, mỗi `toolCallId` có đủ 4 event;
+  - một lỗi 503 tiêm vào `get_payments` hiện thành 1 `TOOL_CALL_RESULT` có `error`, và source bị
+    gọi 2 lần;
+  - áp `STATE_SNAPSHOT` + mọi `STATE_DELTA` cho `status="done"`, đúng `output.case_id`, timeline
+    đủ 5 loại event bắt buộc;
+  - câu hỏi tiếp trong cùng thread được trả lời từ output ("12.0 BRL", "platform"), không gọi MCP
+    thêm; thread khác thì báo chưa có kết quả;
+  - solver ném `NotImplementedError`, gateway không kết nối được, hay `case_id` lạ đều kết thúc
+    bằng `RUN_ERROR` (có `wait_for` 10 s để bắt stream bị treo).
+- **Demo** với `day24 mock-server --fault-rate 0.05`: điều tra `L3A_MOCK_063` hết 6 lần thử tool
+  cho 5 request (1 lần retry). Lần `get_policy("late_delivery")` đầu bị
+  `503 service unavailable` (dòng đỏ), lần sau thành công, case vẫn ra `late_delivery_seller`,
+  7,79 BRL như lần chạy `final`. Chat trả lời đúng tiền hoàn, bên chịu trách nhiệm và 5 evidence ref.
+  Lúc demo mình phát hiện một lỗi trong chat: từ khoá `ref` khớp với chữ "refunded", nên câu hỏi
+  tiền hoàn trả kèm danh sách evidence. Đã sửa và thêm assert vào test.
+
+  ![AG-UI timeline với retry](../../advanced/screenshots/agui-1-timeline-retry.png)
+  ![AG-UI chat](../../advanced/screenshots/agui-2-chat.png)
+
+- **Thảo luận**:
+  1. *Vì sao `TOOL_CALL_RESULT` chỉ mang tóm tắt?* Frontend là vùng kém tin cậy nhất: evidence thô
+     chứa dữ liệu khách hàng và luật nghiệp vụ. Người xem timeline chỉ cần biết agent đã nhận ref
+     nào, miền nào, có `found` hay không. Payload nhỏ cũng giữ stream nhẹ.
+  2. *`STATE_SNAPSHOT` hay `STATE_DELTA`?* Gửi snapshot khi bắt đầu run, khi client kết nối lại hoặc
+     lệch trạng thái (một delta áp lỗi), hoặc khi số delta tích luỹ đã lớn hơn kích thước state.
+     Trong lúc chạy thì gửi delta.
+  3. *Người dùng đóng tab giữa chừng?* Generator SSE bị đóng; khối `finally` trong `investigate`
+     huỷ task `solve_case` để không gọi MCP thêm. Lời gọi đã gửi vẫn nằm trong audit. Nếu cần chạy
+     tiếp thì nên tách thành job nền có `runId` để client kết nối lại và nhận snapshot.

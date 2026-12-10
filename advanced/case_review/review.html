@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Case review</title>
+<style>
+  :root { --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --ok:#2f8f5b; --warn:#b54708; --bg:#fff; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color:var(--fg); background:var(--bg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted);
+       margin:18px 0 6px; }
+  .sub { color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:8px; margin-top:10px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .tile .k { color:var(--muted); font-size:12px; }
+  .tile .v { font-size:16px; font-weight:600; overflow-wrap:anywhere; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top;
+           overflow-wrap:anywhere; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  code { font:12px ui-monospace, Consolas, monospace; }
+  .bad { color:var(--warn); font-weight:600; }
+  .good { color:var(--ok); }
+  .flagbar { display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  select, button { font:inherit; padding:5px 10px; border-radius:6px; border:1px solid var(--line); }
+  button { background:var(--fg); color:#fff; border-color:var(--fg); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { color:var(--muted); }
+  .empty { color:var(--muted); font-style:italic; }
+</style>
+</head>
+<body>
+<h1 id="title">Case review</h1>
+<div class="sub" id="subtitle">Waiting for the host to send a review_case result…</div>
+
+<div class="grid" id="tiles"></div>
+
+<h2>Refund lines</h2>
+<table><thead><tr><th>reason_code</th><th>amount (BRL)</th><th>entity_id</th></tr></thead>
+<tbody id="refunds"></tbody></table>
+
+<h2>Responsible parties · causes · actions</h2>
+<table><tbody id="parties"></tbody></table>
+
+<h2>Data conflicts</h2>
+<table><thead><tr><th>field</th><th>sources</th><th>selected</th><th>resolution</th></tr></thead>
+<tbody id="conflicts"></tbody></table>
+
+<h2>Evidence refs → agent that consumed it</h2>
+<table><thead><tr><th>evidence_ref</th><th>consumed by</th></tr></thead>
+<tbody id="evidence"></tbody></table>
+
+<h2>Trace timeline</h2>
+<table><thead><tr><th>time</th><th>actor</th><th>event</th><th>target / tool</th><th>decision</th></tr></thead>
+<tbody id="timeline"></tbody></table>
+
+<h2>Operator</h2>
+<div class="flagbar">
+  <select id="reason">
+    <option value="NEEDS_HUMAN_REVIEW">NEEDS_HUMAN_REVIEW</option>
+    <option value="WRONG_PRIMARY_ISSUE">WRONG_PRIMARY_ISSUE</option>
+    <option value="WRONG_REFUND_AMOUNT">WRONG_REFUND_AMOUNT</option>
+    <option value="UNLINKED_EVIDENCE">UNLINKED_EVIDENCE</option>
+    <option value="HIGH_VALUE_REFUND">HIGH_VALUE_REFUND</option>
+  </select>
+  <button id="flag" disabled>Flag case</button>
+  <span id="status"></span>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const PROTOCOL_VERSION = "2026-01-26";
+  let nextId = 1;
+  const pending = new Map();
+  let current = null;  // structuredContent of the last review_case result
+
+  // ---- JSON-RPC over postMessage (host is always window.parent) ----
+  function send(msg) { window.parent.postMessage(msg, "*"); }
+  function request(method, params) {
+    const id = nextId++;
+    send({ jsonrpc: "2.0", id, method, params });
+    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  }
+  function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;          // ignore anything not from the host
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+      const p = pending.get(msg.id); pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message || "error")); else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") {
+      const args = (msg.params && msg.params.arguments) || {};
+      if (args.case_id) setText("subtitle", "Loading " + args.case_id + "…");
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const result = msg.params || {};
+      if (result.isError) { setText("subtitle", "review_case failed: " + textOf(result)); return; }
+      render(result.structuredContent);
+    } else if (msg.id !== undefined && msg.method) {
+      // Requests from the host we do not implement (e.g. ui/resource-teardown): acknowledge.
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  });
+
+  // ---- rendering: textContent only, never innerHTML ----
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    return node;
+  }
+  function setText(id, text) { document.getElementById(id).textContent = text; }
+  function textOf(result) {
+    return (result.content || []).filter(c => c.type === "text").map(c => c.text).join(" ");
+  }
+  function fill(id, rows, emptyText, cols) {
+    const body = document.getElementById(id);
+    body.replaceChildren();
+    if (!rows.length) {
+      const tr = el("tr"); const td = el("td", emptyText, "empty"); td.colSpan = cols;
+      tr.append(td); body.append(tr); return;
+    }
+    for (const cells of rows) {
+      const tr = el("tr");
+      for (const cell of cells) tr.append(cell instanceof Node ? wrap(cell) : el("td", cell));
+      body.append(tr);
+    }
+  }
+  function wrap(node) { const td = el("td"); td.append(node); return td; }
+
+  function render(data) {
+    if (!data || !data.case_id) { setText("subtitle", "No structured data in result."); return; }
+    current = data;
+    const a = data.assessment || {};
+    setText("title", "Case " + data.case_id);
+    setText("subtitle", (data.flags && data.flags.length)
+      ? "Flagged: " + data.flags.join(", ") : "Not flagged");
+
+    const tiles = document.getElementById("tiles");
+    tiles.replaceChildren();
+    const unlinked = (data.unlinked_refs || []).length;
+    for (const [k, v, cls] of [
+      ["primary_issue", a.primary_issue], ["case_status", a.case_status],
+      ["confidence", a.confidence], ["refund (BRL)", data.recommended_refund_brl],
+      ["trace events", (data.timeline || []).length], ["evidence refs", (data.evidence || []).length],
+      ["unlinked refs", unlinked, unlinked ? "bad" : "good"],
+      ["data conflicts", (data.data_conflicts || []).length],
+    ]) {
+      const t = el("div", null, "tile"); t.append(el("div", k, "k"), el("div", v, "v " + (cls || "")));
+      tiles.append(t);
+    }
+
+    fill("refunds", (data.refund_lines || []).map(l => [l.reason_code, l.amount_brl, el("code", l.entity_id)]),
+         "No refund", 3);
+    const prow = [];
+    for (const p of data.responsible_parties || []) prow.push(["party", p.party_type + " · " + (p.party_id || "—")]);
+    for (const c of data.ranked_causes || []) prow.push(["cause #" + c.rank, c.cause_code]);
+    for (const act of data.resolution_actions || []) prow.push(["action", act]);
+    fill("parties", prow, "None", 2);
+    fill("conflicts", (data.data_conflicts || []).map(c =>
+      [c.field, (c.sources || []).join(" vs "), c.selected_source, c.resolution_code]), "No conflict", 4);
+    fill("evidence", (data.evidence || []).map(e =>
+      [el("code", e.evidence_ref), el("span", e.consumed_by.join(", "), e.linked ? "good" : "bad")]),
+      "No evidence cited", 2);
+    fill("timeline", (data.timeline || []).map(t =>
+      [(t.occurred_at || "").slice(11, 23), t.actor, t.event_type, t.target || t.tool_name || "",
+       t.decision_code || ""]), "No trace", 5);
+    document.getElementById("flag").disabled = false;
+    reportSize();
+  }
+
+  // ---- flag_case: an app-only tool, called through the host ----
+  document.getElementById("flag").addEventListener("click", async () => {
+    if (!current) return;
+    const reason = document.getElementById("reason").value;
+    setText("status", "Flagging…");
+    try {
+      const result = await request("tools/call",
+        { name: "flag_case", arguments: { case_id: current.case_id, reason_code: reason } });
+      const sc = result.structuredContent || {};
+      setText("status", result.isError ? "Error: " + textOf(result)
+        : (sc.created ? "Flag recorded: " : "Already flagged: ") + reason);
+      if (!result.isError && !current.flags.includes(reason)) {
+        current.flags.push(reason);
+        setText("subtitle", "Flagged: " + current.flags.join(", "));
+      }
+    } catch (err) { setText("status", "Error: " + err.message); }
+  });
+
+  // ---- size reporting ----
+  function reportSize() {
+    const r = document.documentElement.getBoundingClientRect();
+    notify("ui/notifications/size-changed", { width: Math.ceil(r.width), height: Math.ceil(r.height) });
+  }
+  new ResizeObserver(reportSize).observe(document.documentElement);
+
+  // ---- handshake ----
+  request("ui/initialize", {
+    appInfo: { name: "case-review", version: "1.0.0" },
+    appCapabilities: {},
+    protocolVersion: PROTOCOL_VERSION,
+  }).then(() => notify("ui/notifications/initialized", {}))
+    .catch(err => setText("subtitle", "Host refused ui/initialize: " + err.message));
+})();
+</script>
+</body>
+</html>
